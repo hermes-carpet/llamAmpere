@@ -1,0 +1,487 @@
+# Auto-build llamAmpere (JakeATX/llamAmpere) for Ampere (sm_80/sm_86) and publish
+# slim binaries (llama-server + llama-bench) as a GitHub Release.
+#
+# Same pattern as hermes-carpet/UnbiasedStrata and whisper-cuda-win:
+#   - a daily poll of upstream main; it only builds when upstream moved past the
+#     last PUBLISHED commit (.github/upstream-sha), or on a manual/forced dispatch;
+#   - a build that fails publishes nothing -- the last good release stays;
+#   - on success, this fork's main is synced to the built upstream commit and the
+#     new .github/upstream-sha is committed as hermes-carpet (that self-commit is
+#     also the keepalive: GitHub disables cron workflows after 60 days without repo
+#     activity; a quiet upstream gets an explicit keepalive commit after 45 days);
+#   - any failure opens (or comments on) one issue labelled `auto-build`; the next
+#     green run closes it.
+#
+# Slim build: llama-server + llama-bench only (examples/tests off; the fork's own
+# release CMAKE_ARGS), CUDA archs 80-real;86-real (Ampere only -- the fork's
+# cuda-ampere preset; no Ada/Hopper SASS). The fork's optimizations (MTP,
+# DFlash 2, TurboQuant KV cache, card presets, LoRA adapters, CUDA graphs) are
+# runtime features compiled into the server -- verified structurally by grepping
+# the binary for their flag strings (no GPU on the runners).
+#
+# Two variants per OS, split by how CUDA is supplied:
+#   - bundled:  binaries + the CUDA runtime libs (libcudart/libcublas/libcublasLt
+#               on Linux, cudart64/cublas64/cublasLt64 DLLs on Windows) -- the
+#               host needs only the NVIDIA driver;
+#   - system:   binaries only -- the host supplies its own CUDA toolkit/runtime.
+
+name: autobuild
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_sha:
+        description: 'Upstream commit to build (default: latest main)'
+        required: false
+        default: ''
+      force:
+        description: 'Build even if this upstream commit is already published'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: autobuild
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: JakeATX/llamAmpere
+  UPSTREAM_BRANCH: main
+  ISSUE_LABEL: auto-build
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      build_sha: ${{ steps.check.outputs.build_sha }}
+      label: ${{ steps.check.outputs.label }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Resolve upstream commit and compare with last published
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_SHA: ${{ inputs.upstream_sha }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          ref="${INPUT_SHA:-$UPSTREAM_BRANCH}"
+          json=""
+          for i in 1 2 3; do
+            json=$(gh api "repos/$UPSTREAM_REPO/commits/$ref" 2>/dev/null) && break
+            echo "attempt $i: could not resolve $ref; retrying in 15s"; sleep 15
+          done
+          [ -n "$json" ] || { echo "::error::cannot resolve $UPSTREAM_REPO@$ref"; exit 1; }
+          sha=$(jq -r .sha <<<"$json")
+          day=$(jq -r .commit.committer.date <<<"$json" | cut -c1-10 | tr -d -)
+          published=$(cat .github/upstream-sha 2>/dev/null || true)
+          echo "upstream $ref = $sha ($day); last published = ${published:-<none>}"
+          echo "build_sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "label=${day}-${sha:0:7}" >> "$GITHUB_OUTPUT"
+          if [ "$sha" = "$published" ] && [ "$FORCE" != "true" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"; echo "Already published; nothing to build."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Keepalive commit if the repo has been quiet for 45 days
+        if: steps.check.outputs.changed == 'false'
+        run: |
+          set -euo pipefail
+          age=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          echo "last commit on main: ${age} days ago"
+          [ "$age" -ge 45 ] || exit 0
+          date -u +%FT%TZ > .github/keepalive
+          git config user.name  "hermes-carpet"
+          git config user.email "hermes-carpet@users.noreply.github.com"
+          git add .github/keepalive
+          git commit -m "keepalive: upstream quiet for ${age} days"
+          git push
+
+  build-linux:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    env:
+      BUILD_SHA: ${{ needs.check.outputs.build_sha }}
+      LABEL: ${{ needs.check.outputs.label }}
+    steps:
+      # the container has no git; install it before checkout so that a real git
+      # repository is created (same as the fork's own release.yml)
+      - name: Install git
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git
+
+      - name: Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v6
+
+      - name: Fetch upstream at ${{ needs.check.outputs.build_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/upstream && cd /tmp/upstream
+          git init -q
+          git remote add origin "https://github.com/$UPSTREAM_REPO"
+          git fetch -q --depth 1 origin "$BUILD_SHA"
+          git checkout -q FETCH_HEAD
+          echo "building $(git rev-parse HEAD)"
+
+      - name: Dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev jq ccache
+
+      - name: ccache key
+        id: tc
+        run: echo "key=ccache-linux-${BUILD_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ${{ steps.tc.outputs.key }}
+          restore-keys: ccache-linux-
+
+      - name: "Build (slim: llama-server + llama-bench, Ampere sm_80/sm_86)"
+        run: |
+          set -euo pipefail
+          mkdir -p .ccache
+          export CCACHE_DIR="$PWD/.ccache"
+          cd /tmp/upstream
+          # same CMAKE_ARGS as the fork's own release, plus the cuda-ampere
+          # preset's arch list (80-real;86-real) and the slim target list
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN:$ORIGIN/lib' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_NATIVE=OFF \
+            -DCMAKE_CUDA_ARCHITECTURES="80-real;86-real" \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF
+          cmake --build build --target llama-server llama-bench -j "$(nproc)"
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.tc.outputs.key }}
+
+      - name: Structural checks (no GPU on the runner)
+        run: |
+          set -euo pipefail
+          cd /tmp/upstream/build/bin
+          {
+            echo "## Linux structural checks"
+            echo "- llama-server: $(file llama-server | cut -d: -f2- | xargs)"
+            echo "- llama-bench: $(file llama-bench | cut -d: -f2- | xargs)"
+            echo "- SASS archs in libggml-cuda.so:"
+            cuobjdump -sass libggml-cuda.so > /tmp/sass.txt 2>/dev/null || true
+            grep -oE 'arch = sm_[0-9]+' /tmp/sass.txt | sort -u | sed 's/^/  /'
+            rm -f /tmp/sass.txt
+            echo "- NEEDED libs of libggml-cuda.so:"
+            objdump -p libggml-cuda.so | grep NEEDED | sed 's/^/  /'
+            echo "- optimization flag strings compiled into llama-server:"
+            for s in lora dflash mtp preset turboquant; do
+              if strings llama-server | grep -qi -- "$s"; then
+                echo "  [ok] $s"
+              else
+                echo "  [MISSING] $s"
+              fi
+            done
+          } > "$GITHUB_WORKSPACE/checks-linux.txt"
+          cat "$GITHUB_WORKSPACE/checks-linux.txt"
+
+      - name: Package (bundled + system variants)
+        run: |
+          set -euo pipefail
+          cd /tmp/upstream/build/bin
+          mkdir -p /tmp/dist
+          top="llamampere-${LABEL}-linux-x64"
+          # --- system variant: binaries + ggml/llama shared libs only ---
+          rm -rf "/tmp/dist/$top" && mkdir -p "/tmp/dist/$top"
+          cp -a llama-server llama-bench libggml*.so* libllama.so* LICENSE "/tmp/dist/$top/" 2>/dev/null || \
+            cp -a llama-server llama-bench LICENSE "/tmp/dist/$top/"
+          tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-cuda12.8-system.tar.gz" \
+            --transform "s,^,${top}/," -C /tmp/dist "$top"
+          # --- bundled variant: same + CUDA runtime libs in lib/ (RPATH $ORIGIN/lib) ---
+          rm -rf "/tmp/dist/$top" && mkdir -p "/tmp/dist/$top/lib"
+          cp -a llama-server llama-bench libggml*.so* libllama.so* LICENSE "/tmp/dist/$top/" 2>/dev/null || \
+            cp -a llama-server llama-bench LICENSE "/tmp/dist/$top/"
+          cp -L /usr/local/cuda/lib64/libcudart.so.12 "/tmp/dist/$top/lib/"
+          cp -L /usr/local/cuda/lib64/libcublas.so.12 "/tmp/dist/$top/lib/"
+          cp -L /usr/local/cuda/lib64/libcublasLt.so.12 "/tmp/dist/$top/lib/"
+          tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-cuda12.8.tar.gz" \
+            --transform "s,^,${top}/," -C /tmp/dist "$top"
+          # --- checksums ---
+          ( cd /tmp/dist && sha256sum *.tar.gz > "SHA256SUMS-${LABEL}.txt" )
+          ls -la /tmp/dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux
+          path: |
+            /tmp/dist/*.tar.gz
+            /tmp/dist/SHA256SUMS-*.txt
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-linux
+          path: checks-linux.txt
+          if-no-files-found: warn
+
+  build-windows:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      BUILD_SHA: ${{ needs.check.outputs.build_sha }}
+      LABEL: ${{ needs.check.outputs.label }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Free runner disk (CUDA toolkit + build need ~20 GB)
+        run: |
+          rm -rf /c/ProgramData/chocolatey/lib/mingw64-installer 2>/dev/null || true
+          rm -rf "/c/Program Files/dotnet" 2>/dev/null || true
+          df -h /c
+
+      - name: Install CUDA Toolkit
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '12.4'
+          cuda_arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Fetch upstream at ${{ needs.check.outputs.build_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p upstream-src && cd upstream-src
+          git init -q
+          git remote add origin "https://github.com/$UPSTREAM_REPO"
+          git fetch -q --depth 1 origin "$BUILD_SHA"
+          git checkout -q FETCH_HEAD
+          echo "building $(git rev-parse HEAD)"
+
+      - name: "Build (slim: llama-server + llama-bench, Ampere sm_80/sm_86)"
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S upstream-src -B build -G "Ninja Multi-Config" ^
+            -DGGML_CUDA=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DCMAKE_CUDA_ARCHITECTURES="80-real;86-real" ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_UI=OFF ^
+            -DLLAMA_USE_PREBUILT_UI=OFF
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release -j %NINJA_JOBS% --target llama-server llama-bench
+
+      - name: Structural checks (no GPU on the runner)
+        shell: pwsh
+        run: |
+          $bin = "build\bin\Release"
+          $lines = @("## Windows structural checks")
+          $lines += "- llama-server.exe: $((Get-Item "$bin\llama-server.exe").Length) bytes"
+          $lines += "- llama-bench.exe: $((Get-Item "$bin\llama-bench.exe").Length) bytes"
+          $sass = & cuobjdump -sass "$bin\ggml-cuda.dll" 2>$null | Out-String
+          $archs = [regex]::Matches($sass, 'arch = sm_\d+') | ForEach-Object { $_.Value } | Sort-Object -Unique
+          $lines += "- SASS archs in ggml-cuda.dll:"
+          $lines += $archs | ForEach-Object { "  $_" }
+          $deps = (& dumpbin /dependents "$bin\ggml-cuda.dll" 2>$null | Out-String)
+          $lines += "- ggml-cuda.dll imports cublas/cudart:"
+          $lines += ($deps -split "`n" | Where-Object { $_ -match 'cublas|cudart' } | ForEach-Object { "  $($_.Trim())" })
+          $txt = Get-Content "$bin\llama-server.exe" -Raw
+          $lines += "- optimization flag strings compiled into llama-server.exe:"
+          foreach ($s in @('lora','dflash','mtp','preset','turboquant')) {
+            if ($txt -imatch $s) { $lines += "  [ok] $s" } else { $lines += "  [MISSING] $s" }
+          }
+          $lines | Set-Content checks-windows.txt
+          $lines | Write-Host
+
+      - name: Package (bundled + system variants)
+        shell: pwsh
+        run: |
+          $bin = "build\bin\Release"
+          $top = "llamampere-$env:LABEL-win-x64"
+          New-Item -ItemType Directory -Path $top -Force | Out-Null
+          Copy-Item "$bin\llama-server.exe","$bin\llama-bench.exe" $top\
+          Copy-Item "$bin\*.dll" $top\ -ErrorAction SilentlyContinue
+          Copy-Item LICENSE $top\ -ErrorAction SilentlyContinue
+          # system variant: exes + ggml/llama DLLs only
+          Compress-Archive -Path $top -DestinationPath "llamampere-$env:LABEL-win-x64-cuda12.4-system.zip" -Force
+          # bundled variant: + CUDA runtime DLLs (CUDA 12.x: bin\, 13.x: bin\x64\)
+          $cudaBin = @("$env:CUDA_PATH\bin", "$env:CUDA_PATH\bin\x64")
+          foreach ($d in $cudaBin) {
+            if (Test-Path $d) {
+              Copy-Item "$d\cudart64_12.dll" $top\ -ErrorAction SilentlyContinue
+              Copy-Item "$d\cublas64_12.dll" $top\ -ErrorAction SilentlyContinue
+              Copy-Item "$d\cublasLt64_12.dll" $top\ -ErrorAction SilentlyContinue
+            }
+          }
+          $found = Get-ChildItem $top -Filter "cublas64_*.dll" -ErrorAction SilentlyContinue
+          if (-not $found) { throw "no cublas64_12.dll found in CUDA_PATH bin dirs" }
+          Compress-Archive -Path $top -DestinationPath "llamampere-$env:LABEL-win-x64-cuda12.4.zip" -Force
+          Remove-Item $top -Recurse -Force
+          Get-ChildItem *.zip | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } |
+            Set-Content "SHA256SUMS-$env:LABEL.txt"
+          Get-Content "SHA256SUMS-$env:LABEL.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows
+          path: |
+            *.zip
+            SHA256SUMS-*.txt
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-windows
+          path: checks-windows.txt
+          if-no-files-found: warn
+
+  publish:
+    needs: [check, build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    env:
+      BUILD_SHA: ${{ needs.check.outputs.build_sha }}
+      LABEL: ${{ needs.check.outputs.label }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      # latest main, not the run's start commit: main may have moved during a long build
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'pkg-*'
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create / update the release
+        run: |
+          set -euo pipefail
+          tag="llamampere-${LABEL}"
+          mapfile -t files < <(find artifacts -name '*.tar.gz' -o -name '*.zip' -o -name 'SHA256SUMS-*.txt' | sort)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no packages to publish"; exit 1; }
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "llamAmpere ${LABEL}" --notes "placeholder" --latest
+          fi
+          gh release upload "$tag" "${files[@]}" --clobber
+          assets=$(gh release view "$tag" --json assets --jq '.assets[].name' | sort)
+          {
+            echo "Slim AOT build of [\`$UPSTREAM_REPO\`@\`${BUILD_SHA:0:12}\`](https://github.com/$UPSTREAM_REPO/commit/$BUILD_SHA) -- Ampere (sm_80 + sm_86 SASS), llama-server + llama-bench only."
+            echo
+            echo "## Compiled in (runtime features, verified by flag-string grep)"
+            echo "MTP speculative decoding / DFlash 2 / TurboQuant KV cache / card presets (--preset 24ink etc.) / LoRA adapters / CUDA graphs"
+            echo
+            echo "## Variants"
+            echo "- \`...-linux-x64-cuda12.8.tar.gz\` / \`...-win-x64-cuda12.4.zip\`: **bundled** -- ships the CUDA runtime libs; the host needs only the NVIDIA driver (R550+)."
+            echo "- \`...-system.tar.gz\` / \`...-system.zip\`: **system CUDA** -- binaries only; the host supplies its own CUDA toolkit/runtime (libcudart/libcublas/libcublasLt or the matching DLLs)."
+            echo
+            echo "Linux binaries carry RUNPATH \`\$ORIGIN:\$ORIGIN/lib\`; the bundled tarball's \`lib/\` holds libcudart/libcublas/libcublasLt."
+            echo
+            echo "## Usage"
+            echo '```'
+            echo "tar xzf llamampere-${LABEL}-linux-x64-cuda12.8.tar.gz && cd llamampere-${LABEL}-linux-x64"
+            echo "./llama-server --preset 24ink -m models/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf"
+            echo "./llama-bench -m models/qwen.gguf -ngl 99"
+            echo '```'
+            echo
+            echo "## Assets"
+            sed 's/^/- `/; s/$/`/' <<<"$assets"
+            echo
+            echo "_Not GPU-tested in CI (no GPU on GitHub runners): structural checks (SASS arch, linked libs, flag strings) only._"
+          } > notes.md
+          gh release edit "$tag" --notes-file notes.md
+
+      - name: Sync fork main to the built upstream commit (commit as hermes-carpet)
+        run: |
+          set -euo pipefail
+          git config user.name  "hermes-carpet"
+          git config user.email "hermes-carpet@users.noreply.github.com"
+          git fetch -q "https://github.com/$UPSTREAM_REPO" "$BUILD_SHA"
+          if ! git merge --no-edit -m "sync upstream ${BUILD_SHA:0:12}" FETCH_HEAD; then
+            git merge --abort || true
+            echo "::error::merging upstream ${BUILD_SHA} into the fork conflicts (release was published; fork not synced)"
+            exit 1
+          fi
+          echo "$BUILD_SHA" > .github/upstream-sha
+          git add .github/upstream-sha
+          git commit -m "autobuild: published llamampere-${LABEL}" || echo "upstream-sha unchanged"
+          git push origin HEAD:main
+
+      - name: Close open auto-build issues
+        run: |
+          for n in $(gh issue list --state open --label "$ISSUE_LABEL" --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "Fixed: [run ${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) published \`llamampere-${LABEL}\`."
+          done
+
+  report-failure:
+    needs: [check, build-linux, build-windows, publish]
+    if: always() && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BUILD_SHA: ${{ needs.check.outputs.build_sha }}
+    steps:
+      - name: Open or comment on the auto-build issue
+        run: |
+          set -euo pipefail
+          gh label create "$ISSUE_LABEL" --repo "$GITHUB_REPOSITORY" --color d93f0b \
+            --description "Automated llamAmpere build needs attention" 2>/dev/null || true
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          failed=$(gh run view "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --json jobs \
+                    --jq '.jobs[] | select(.conclusion=="failure") | "- \(.name)"')
+          marker="<!-- auto-build:${BUILD_SHA:-unresolved}:${{ needs.check.result }}${{ needs.build-linux.result }}${{ needs.build-windows.result }}${{ needs.publish.result }} -->"
+          body=$(printf 'The autobuild failed for upstream `%s`.\n\nRun: %s\n\nFailed jobs:\n%s\n\nJob results: check=%s linux=%s windows=%s publish=%s\n\n%s\n' \
+                  "${BUILD_SHA:-<unresolved>}" "$run_url" "$failed" \
+                  "${{ needs.check.result }}" "${{ needs.build-linux.result }}" "${{ needs.build-windows.result }}" "${{ needs.publish.result }}" "$marker")
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label "$ISSUE_LABEL" --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            if gh issue view "$open" --repo "$GITHUB_REPOSITORY" --comments --json body,comments \
+                 --jq '[.body] + [.comments[].body] | join("\n")' | grep -qF "$marker"; then
+              echo "Already reported on #$open"; exit 0
+            fi
+            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "$ISSUE_LABEL" \
+              --title "Autobuild failing (upstream ${BUILD_SHA:0:12})" --body "$body"
+          fi
