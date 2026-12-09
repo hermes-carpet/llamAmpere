@@ -317,11 +317,18 @@ jobs:
           $lines = @("## Windows structural checks")
           $lines += "- llama-server.exe: $((Get-Item "$bin\llama-server.exe").Length) bytes"
           $lines += "- llama-bench.exe: $((Get-Item "$bin\llama-bench.exe").Length) bytes"
-          $sass = & cuobjdump -sass "$bin\ggml-cuda.dll" 2>$null | Out-String
-          $archs = [regex]::Matches($sass, 'arch = sm_\d+') | ForEach-Object { $_.Value } | Sort-Object -Unique
+          # SASS dumps are huge (>100 MB for a 2-arch DLL): redirect to a temp
+          # file, keep only the arch lines, delete the file (never Out-String it)
+          $sassFile = "$env:RUNNER_TEMP\sass-win.txt"
+          & cuobjdump -sass "$bin\ggml-cuda.dll" > $sassFile 2>$null
+          $archs = Select-String -Path $sassFile -Pattern 'arch = sm_\d+' | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
+          Remove-Item $sassFile -Force -ErrorAction SilentlyContinue
           $lines += "- SASS archs in ggml-cuda.dll:"
           $lines += $archs | ForEach-Object { "  $_" }
-          $deps = (& dumpbin /dependents "$bin\ggml-cuda.dll" 2>$null | Out-String)
+          # dumpbin needs the VS environment; locate it explicitly (not on PATH)
+          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $deps = ""
+          if ($dumpbin) { $deps = (& $dumpbin.FullName /dependents "$bin\ggml-cuda.dll" 2>$null | Out-String) }
           $lines += "- ggml-cuda.dll imports cublas/cudart:"
           $lines += ($deps -split "`n" | Where-Object { $_ -match 'cublas|cudart' } | ForEach-Object { "  $($_.Trim())" })
           $txt = Get-Content "$bin\llama-server.exe" -Raw
