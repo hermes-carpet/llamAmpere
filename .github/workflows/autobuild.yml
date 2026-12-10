@@ -13,9 +13,8 @@
 #     green run closes it.
 #
 # Slim build: llama-server + llama-bench only (examples/tests off; the fork's own
-# release CMAKE_ARGS). The build matrix splits by GPU family -- 2 runners for
-# sm80 (A100/A6000 family) and sm86 (RTX 30-series), each binary carrying a
-# single -real SASS target (no Ada/Hopper, no fat binary). The fork's
+# release CMAKE_ARGS). Built for sm86 (RTX 30-series) only -- a single -real SASS
+# target (no sm80/A100, no Ada/Hopper, no fat binary). The fork's
 # optimizations (MTP, DFlash 2, TurboQuant KV cache, card presets, LoRA adapters,
 # CUDA graphs) are runtime features compiled into the server -- verified
 # structurally by grepping the binary for their flag strings (no GPU on runners).
@@ -128,7 +127,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sm: ['80', '86']   # 80 = A100/A6000 family, 86 = RTX 30-series
+        sm: ['86']   # RTX 30-series only (sm80/A100 dropped -- not needed)
     env:
       BUILD_SHA: ${{ needs.check.outputs.build_sha }}
       LABEL: ${{ needs.check.outputs.label }}
@@ -206,7 +205,14 @@ jobs:
             -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_SERVER=ON \
             -DLLAMA_BUILD_UI=OFF \
-            -DLLAMA_USE_PREBUILT_UI=OFF
+            -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined
+          # --allow-shlib-undefined: libggml-cuda.so carries NEEDED libcuda.so.1
+          # (driver API: cuMem*/cuCtx*), but the build runner has no GPU/driver,
+          # so the stubs dir only has libcuda.so (no libcuda.so.1 file) and the
+          # final exe link warns "libcuda.so.1 not found" + undefined refs. The
+          # fork's own CI uses this exact flag; symbols resolve at runtime against
+          # the real driver on the target box.
           # -j 2, NOT $(nproc)=4: ai4.cu/mmvq.cu are heavily-templated and each
           # nvcc peaks at several GB; 4 parallel OOM-killed the 16 GB runner last
           # run ("Killed" + heavy swap). 2 leaves comfortable headroom.
@@ -318,9 +324,8 @@ jobs:
           {
             echo "Slim AOT build of [\`$UPSTREAM_REPO\`@\`${BUILD_SHA:0:12}\`](https://github.com/$UPSTREAM_REPO/commit/$BUILD_SHA) -- Ampere, llama-server + llama-bench only."
             echo
-            echo "## GPU families (separate binaries per SM)"
-            echo "- \`sm80\`: Ampere compute 8.0 -- A100 / A6000 / RTX A6000 family"
-            echo "- \`sm86\`: Ampere compute 8.6 -- RTX 30-series (3070-3090 Ti)"
+            echo "## GPU family"
+            echo "- \`sm86\`: Ampere compute 8.6 -- RTX 30-series (3070-3090 Ti). Single -real SASS target."
             echo
             echo "## Compiled in (runtime features, verified by flag-string grep)"
             echo "MTP speculative decoding / DFlash 2 / TurboQuant KV cache / card presets (--preset 24ink etc.) / LoRA adapters / CUDA graphs"
