@@ -13,11 +13,12 @@
 #     green run closes it.
 #
 # Slim build: llama-server + llama-bench only (examples/tests off; the fork's own
-# release CMAKE_ARGS), CUDA archs 80-real;86-real (Ampere only -- the fork's
-# cuda-ampere preset; no Ada/Hopper SASS). The fork's optimizations (MTP,
-# DFlash 2, TurboQuant KV cache, card presets, LoRA adapters, CUDA graphs) are
-# runtime features compiled into the server -- verified structurally by grepping
-# the binary for their flag strings (no GPU on the runners).
+# release CMAKE_ARGS). The build matrix splits by GPU family -- 4 runners across
+# 2 OSes x 2 SMs (sm80 = A100/A6000 family, sm86 = RTX 30-series), each binary
+# carrying a single -real SASS target (no Ada/Hopper, no fat binary). The fork's
+# optimizations (MTP, DFlash 2, TurboQuant KV cache, card presets, LoRA adapters,
+# CUDA graphs) are runtime features compiled into the server -- verified
+# structurally by grepping the binary for their flag strings (no GPU on runners).
 #
 # Two variants per OS, split by how CUDA is supplied:
 #   - bundled:  binaries + the CUDA runtime libs (libcudart/libcublas/libcublasLt
@@ -117,9 +118,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sm: ['80', '86']   # 80 = A100/A6000 family, 86 = RTX 30-series
     env:
       BUILD_SHA: ${{ needs.check.outputs.build_sha }}
       LABEL: ${{ needs.check.outputs.label }}
+      SM: ${{ matrix.sm }}
     steps:
       # the container has no git; install it before checkout so that a real git
       # repository is created (same as the fork's own release.yml)
@@ -150,14 +156,14 @@ jobs:
 
       - name: ccache key
         id: tc
-        run: echo "key=ccache-linux-${BUILD_SHA}" >> "$GITHUB_OUTPUT"
+        run: echo "key=ccache-linux-sm${SM}-${BUILD_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Restore ccache
         uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: ${{ steps.tc.outputs.key }}
-          restore-keys: ccache-linux-
+          restore-keys: ccache-linux-sm${SM}-
 
       - name: "Build (slim: llama-server + llama-bench, Ampere sm_80/sm_86)"
         run: |
@@ -174,7 +180,7 @@ jobs:
             -DGGML_CUDA=ON \
             -DGGML_CUDA_NCCL=OFF \
             -DGGML_NATIVE=OFF \
-            -DCMAKE_CUDA_ARCHITECTURES="80-real;86-real" \
+            -DCMAKE_CUDA_ARCHITECTURES="${SM}-real" \
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
@@ -221,12 +227,12 @@ jobs:
           set -euo pipefail
           cd /tmp/upstream/build/bin
           mkdir -p /tmp/dist
-          top="llamampere-${LABEL}-linux-x64"
+          top="llamampere-${LABEL}-linux-x64-sm${SM}"
           # --- system variant: binaries + ggml/llama shared libs only ---
           rm -rf "/tmp/dist/$top" && mkdir -p "/tmp/dist/$top"
           cp -a llama-server llama-bench libggml*.so* libllama.so* LICENSE "/tmp/dist/$top/" 2>/dev/null || \
             cp -a llama-server llama-bench LICENSE "/tmp/dist/$top/"
-          tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-cuda12.8-system.tar.gz" \
+          tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-sm${SM}-cuda12.8-system.tar.gz" \
             --transform "s,^,${top}/," -C /tmp/dist "$top"
           # --- bundled variant: same + CUDA runtime libs in lib/ (RPATH $ORIGIN/lib) ---
           rm -rf "/tmp/dist/$top" && mkdir -p "/tmp/dist/$top/lib"
@@ -235,7 +241,7 @@ jobs:
           cp -L /usr/local/cuda/lib64/libcudart.so.12 "/tmp/dist/$top/lib/"
           cp -L /usr/local/cuda/lib64/libcublas.so.12 "/tmp/dist/$top/lib/"
           cp -L /usr/local/cuda/lib64/libcublasLt.so.12 "/tmp/dist/$top/lib/"
-          tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-cuda12.8.tar.gz" \
+          tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-sm${SM}-cuda12.8.tar.gz" \
             --transform "s,^,${top}/," -C /tmp/dist "$top"
           # --- checksums ---
           ( cd /tmp/dist && sha256sum *.tar.gz > "SHA256SUMS-${LABEL}.txt" )
@@ -243,7 +249,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pkg-linux
+          name: pkg-linux-sm${{ matrix.sm }}
           path: |
             /tmp/dist/*.tar.gz
             /tmp/dist/SHA256SUMS-*.txt
@@ -252,7 +258,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: checks-linux
+          name: checks-linux-sm${{ matrix.sm }}
           path: checks-linux.txt
           if-no-files-found: warn
 
@@ -261,9 +267,14 @@ jobs:
     if: needs.check.outputs.changed == 'true'
     runs-on: windows-2022
     timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        sm: ['80', '86']
     env:
       BUILD_SHA: ${{ needs.check.outputs.build_sha }}
       LABEL: ${{ needs.check.outputs.label }}
+      SM: ${{ matrix.sm }}
     steps:
       - uses: actions/checkout@v6
 
@@ -299,7 +310,7 @@ jobs:
           cmake -S upstream-src -B build -G "Ninja Multi-Config" ^
             -DGGML_CUDA=ON ^
             -DGGML_NATIVE=OFF ^
-            -DCMAKE_CUDA_ARCHITECTURES="80-real;86-real" ^
+            -DCMAKE_CUDA_ARCHITECTURES="%SM%-real" ^
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
             -DLLAMA_BUILD_EXAMPLES=OFF ^
             -DLLAMA_BUILD_TESTS=OFF ^
@@ -343,13 +354,13 @@ jobs:
         shell: pwsh
         run: |
           $bin = "build\bin\Release"
-          $top = "llamampere-$env:LABEL-win-x64"
+          $top = "llamampere-$env:LABEL-win-x64-sm$env:SM"
           New-Item -ItemType Directory -Path $top -Force | Out-Null
           Copy-Item "$bin\llama-server.exe","$bin\llama-bench.exe" $top\
           Copy-Item "$bin\*.dll" $top\ -ErrorAction SilentlyContinue
           Copy-Item LICENSE $top\ -ErrorAction SilentlyContinue
           # system variant: exes + ggml/llama DLLs only
-          Compress-Archive -Path $top -DestinationPath "llamampere-$env:LABEL-win-x64-cuda12.4-system.zip" -Force
+          Compress-Archive -Path $top -DestinationPath "llamampere-$env:LABEL-win-x64-sm$env:SM-cuda12.4-system.zip" -Force
           # bundled variant: + CUDA runtime DLLs (CUDA 12.x: bin\, 13.x: bin\x64\)
           $cudaBin = @("$env:CUDA_PATH\bin", "$env:CUDA_PATH\bin\x64")
           foreach ($d in $cudaBin) {
@@ -361,7 +372,7 @@ jobs:
           }
           $found = Get-ChildItem $top -Filter "cublas64_*.dll" -ErrorAction SilentlyContinue
           if (-not $found) { throw "no cublas64_12.dll found in CUDA_PATH bin dirs" }
-          Compress-Archive -Path $top -DestinationPath "llamampere-$env:LABEL-win-x64-cuda12.4.zip" -Force
+          Compress-Archive -Path $top -DestinationPath "llamampere-$env:LABEL-win-x64-sm$env:SM-cuda12.4.zip" -Force
           Remove-Item $top -Recurse -Force
           Get-ChildItem *.zip | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } |
             Set-Content "SHA256SUMS-$env:LABEL.txt"
@@ -369,7 +380,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pkg-windows
+          name: pkg-windows-sm${{ matrix.sm }}
           path: |
             *.zip
             SHA256SUMS-*.txt
@@ -378,7 +389,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: checks-windows
+          name: checks-windows-sm${{ matrix.sm }}
           path: checks-windows.txt
           if-no-files-found: warn
 
@@ -414,13 +425,17 @@ jobs:
           gh release upload "$tag" "${files[@]}" --clobber
           assets=$(gh release view "$tag" --json assets --jq '.assets[].name' | sort)
           {
-            echo "Slim AOT build of [\`$UPSTREAM_REPO\`@\`${BUILD_SHA:0:12}\`](https://github.com/$UPSTREAM_REPO/commit/$BUILD_SHA) -- Ampere (sm_80 + sm_86 SASS), llama-server + llama-bench only."
+            echo "Slim AOT build of [\`$UPSTREAM_REPO\`@\`${BUILD_SHA:0:12}\`](https://github.com/$UPSTREAM_REPO/commit/$BUILD_SHA) -- Ampere, llama-server + llama-bench only."
+            echo
+            echo "## GPU families (separate binaries per SM)"
+            echo "- \`sm80\`: Ampere compute 8.0 -- A100 / A6000 / RTX A6000 family"
+            echo "- \`sm86\`: Ampere compute 8.6 -- RTX 30-series (3070-3090 Ti)"
             echo
             echo "## Compiled in (runtime features, verified by flag-string grep)"
             echo "MTP speculative decoding / DFlash 2 / TurboQuant KV cache / card presets (--preset 24ink etc.) / LoRA adapters / CUDA graphs"
             echo
-            echo "## Variants"
-            echo "- \`...-linux-x64-cuda12.8.tar.gz\` / \`...-win-x64-cuda12.4.zip\`: **bundled** -- ships the CUDA runtime libs; the host needs only the NVIDIA driver (R550+)."
+            echo "## Variants (per OS x SM)"
+            echo "- \`...-linux-x64-smNN-cuda12.8.tar.gz\` / \`...-win-x64-smNN-cuda12.4.zip\`: **bundled** -- ships the CUDA runtime libs; the host needs only the NVIDIA driver (R550+)."
             echo "- \`...-system.tar.gz\` / \`...-system.zip\`: **system CUDA** -- binaries only; the host supplies its own CUDA toolkit/runtime (libcudart/libcublas/libcublasLt or the matching DLLs)."
             echo
             echo "Linux binaries carry RUNPATH \`\$ORIGIN:\$ORIGIN/lib\`; the bundled tarball's \`lib/\` holds libcudart/libcublas/libcublasLt."
