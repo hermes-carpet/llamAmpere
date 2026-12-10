@@ -214,10 +214,18 @@ jobs:
           # final exe link warns "libcuda.so.1 not found" + undefined refs. The
           # fork's own CI uses this exact flag; symbols resolve at runtime against
           # the real driver on the target box.
-          # -j 2, NOT $(nproc)=4: ai4.cu/mmvq.cu are heavily-templated and each
-          # nvcc peaks at several GB; 4 parallel OOM-killed the 16 GB runner last
-          # run ("Killed" + heavy swap). 2 leaves comfortable headroom.
-          cmake --build build --target llama-server llama-bench -j 2
+          # Best-effort swap safety net for -j 4: 4 parallel nvcc on the heavily
+          # templated ai4.cu/mmvq.cu OOM-killed the 16 GB runner on the 2-arch
+          # build. sm86-only lowers the per-nvcc peak, but swap is cheap insurance
+          # so a memory spike swaps instead of getting the build killed. Best
+          # effort: if the disk is too tight the file/swapon fail and we proceed.
+          sudo fallocate -l 4G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 2>/dev/null || true
+          sudo chmod 600 /swapfile 2>/dev/null || true
+          sudo swapon /swapfile 2>/dev/null || true
+          free -h
+          # -j 4 (was -j 2): sm86-only build has a lower per-nvcc peak than the
+          # 2-arch build that OOM'd at -j 4; the swap above is the safety net.
+          cmake --build build --target llama-server llama-bench -j 4
 
       - name: Save ccache
         if: always()
