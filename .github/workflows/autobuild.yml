@@ -117,7 +117,11 @@ jobs:
     if: needs.check.outputs.changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
-    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    # slim runner: cuda "base" (~1 GB) + only the components ggml-cuda needs,
+    # instead of the ~5 GB "devel" image (which also carries profilers, samples,
+    # docs). Components are version-pinned; GGML_CUDA_CCCL_VERSION still pins
+    # CCCL v3.4.3 at configure time for CTK < 13.5.
+    container: nvidia/cuda:12.8.2-base-ubuntu24.04
     strategy:
       fail-fast: false
       matrix:
@@ -151,8 +155,20 @@ jobs:
 
       - name: Dependencies
         run: |
+          set -euo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev jq ccache
+          # slim CUDA build surface: nvcc + cudart + cublas/cublasLt + NVRTC + CCCL
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build libssl-dev jq ccache \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 \
+            cuda-nvrtc-dev-12-8 cuda-cccl-12-8
+          # the base image ships no /usr/local/cuda symlink or PATH; wire them up
+          ln -sfn /usr/local/cuda-12.8 /usr/local/cuda
+          echo "CUDA_HOME=/usr/local/cuda" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+          # fail fast HERE (not deep in a long build) if a component is missing
+          command -v nvcc >/dev/null 2>&1 || { echo "::error::nvcc not found after component install"; exit 1; }
+          nvcc --version
 
       - name: ccache key
         id: tc
