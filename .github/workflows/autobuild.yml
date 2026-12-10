@@ -160,10 +160,11 @@ jobs:
           set -euo pipefail
           apt-get update
           # slim CUDA build surface: nvcc + cudart + cublas/cublasLt + NVRTC + CCCL
+          # + cuobjdump (SASS check); file/objdump/strings for the structural checks
           apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build libssl-dev jq ccache \
+            build-essential cmake ninja-build libssl-dev jq ccache file \
             cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 \
-            cuda-nvrtc-dev-12-8 cuda-cccl-12-8
+            cuda-nvrtc-dev-12-8 cuda-cccl-12-8 cuda-cuobjdump-12-8
           # the base image ships no /usr/local/cuda symlink or PATH; wire them up
           ln -sfn /usr/local/cuda-12.8 /usr/local/cuda
           echo "CUDA_HOME=/usr/local/cuda" >> "$GITHUB_ENV"
@@ -235,10 +236,10 @@ jobs:
             echo "- llama-bench: $(file llama-bench | cut -d: -f2- | xargs)"
             echo "- SASS archs in libggml-cuda.so:"
             cuobjdump -sass libggml-cuda.so > /tmp/sass.txt 2>/dev/null || true
-            grep -oE 'arch = sm_[0-9]+' /tmp/sass.txt | sort -u | sed 's/^/  /'
+            grep -oE 'arch = sm_[0-9]+' /tmp/sass.txt | sort -u | sed 's/^/  /' || echo "  (no arch lines matched)"
             rm -f /tmp/sass.txt
             echo "- NEEDED libs of libggml-cuda.so:"
-            objdump -p libggml-cuda.so | grep NEEDED | sed 's/^/  /'
+            objdump -p libggml-cuda.so | grep NEEDED | sed 's/^/  /' || echo "  (none)"
             echo "- optimization flag strings compiled into llama-server:"
             for s in lora dflash mtp preset turboquant; do
               if strings llama-server | grep -qi -- "$s"; then
