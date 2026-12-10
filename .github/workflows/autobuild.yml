@@ -240,9 +240,11 @@ jobs:
             rm -f /tmp/sass.txt
             echo "- NEEDED libs of libggml-cuda.so:"
             objdump -p libggml-cuda.so | grep NEEDED | sed 's/^/  /' || echo "  (none)"
-            echo "- optimization flag strings compiled into llama-server:"
+            echo "- optimization flag strings compiled into the binaries+libs:"
+            # grep the launchers AND every shared lib -- the flags live in
+            # libllama-common/-server-impl/libggml-cuda, not the thin launcher
             for s in lora dflash mtp preset turboquant; do
-              if strings llama-server | grep -qi -- "$s"; then
+              if strings llama-server llama-bench lib*.so* 2>/dev/null | grep -qi -- "$s"; then
                 echo "  [ok] $s"
               else
                 echo "  [MISSING] $s"
@@ -255,27 +257,26 @@ jobs:
         run: |
           set -euo pipefail
           cd /tmp/upstream/build/bin
-          # LICENSE lives at the repo root, not in build/bin -- the fork's own
-          # release.yml copies it in first; without this the pack cp dies on
-          # "cannot stat 'LICENSE'"
+          # LICENSE lives at the repo root, not in build/bin
           cp /tmp/upstream/LICENSE .
-          mkdir -p /tmp/dist
           top="llamampere-${LABEL}-linux-x64-sm${SM}"
-          # --- system variant: binaries + ggml/llama shared libs only ---
-          rm -rf "/tmp/dist/$top" && mkdir -p "/tmp/dist/$top"
-          cp -a llama-server llama-bench libggml*.so* libllama.so* LICENSE "/tmp/dist/$top/" 2>/dev/null || \
-            cp -a llama-server llama-bench LICENSE "/tmp/dist/$top/"
+          mkdir -p /tmp/dist
+          # --- system variant: pack the ENTIRE build/bin ---
+          # llama-server/bench are thin launchers that NEED libllama-server-impl.so /
+          # libllama-bench-impl.so / libllama-common.so. The old `libllama.so*` glob
+          # missed those (libllama-* != libllama.so*), so shipped binaries couldn't
+          # run. The fork's own release.yml packs the whole bin dir. Transform
+          # "s,^\.,${top}," (not "s,^,${top}/,") avoids double-nesting.
           tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-sm${SM}-cuda12.8-system.tar.gz" \
-            --transform "s,^,${top}/," -C /tmp/dist "$top"
-          # --- bundled variant: same + CUDA runtime libs in lib/ (RPATH $ORIGIN/lib) ---
-          rm -rf "/tmp/dist/$top" && mkdir -p "/tmp/dist/$top/lib"
-          cp -a llama-server llama-bench libggml*.so* libllama.so* LICENSE "/tmp/dist/$top/" 2>/dev/null || \
-            cp -a llama-server llama-bench LICENSE "/tmp/dist/$top/"
-          cp -L /usr/local/cuda/lib64/libcudart.so.12 "/tmp/dist/$top/lib/"
-          cp -L /usr/local/cuda/lib64/libcublas.so.12 "/tmp/dist/$top/lib/"
-          cp -L /usr/local/cuda/lib64/libcublasLt.so.12 "/tmp/dist/$top/lib/"
+            --transform "s,^\.,${top}," -C /tmp/upstream/build/bin .
+          # --- bundled variant: build/bin + CUDA runtime libs under lib/ (RPATH $ORIGIN/lib) ---
+          rm -rf /tmp/dist/stage && mkdir -p /tmp/dist/stage/lib
+          cp -a /tmp/upstream/build/bin/. /tmp/dist/stage/
+          cp -L /usr/local/cuda/lib64/libcudart.so.12 /tmp/dist/stage/lib/
+          cp -L /usr/local/cuda/lib64/libcublas.so.12 /tmp/dist/stage/lib/
+          cp -L /usr/local/cuda/lib64/libcublasLt.so.12 /tmp/dist/stage/lib/
           tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-sm${SM}-cuda12.8.tar.gz" \
-            --transform "s,^,${top}/," -C /tmp/dist "$top"
+            --transform "s,^\.,${top}," -C /tmp/dist/stage .
           # --- checksums ---
           ( cd /tmp/dist && sha256sum *.tar.gz > "SHA256SUMS-${LABEL}.txt" )
           ls -la /tmp/dist
