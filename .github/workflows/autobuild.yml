@@ -255,6 +255,10 @@ jobs:
         run: |
           set -euo pipefail
           cd /tmp/upstream/build/bin
+          # LICENSE lives at the repo root, not in build/bin -- the fork's own
+          # release.yml copies it in first; without this the pack cp dies on
+          # "cannot stat 'LICENSE'"
+          cp /tmp/upstream/LICENSE .
           mkdir -p /tmp/dist
           top="llamampere-${LABEL}-linux-x64-sm${SM}"
           # --- system variant: binaries + ggml/llama shared libs only ---
