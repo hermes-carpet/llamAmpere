@@ -121,9 +121,9 @@ jobs:
     timeout-minutes: 240
     # slim runner: cuda "base" (~1 GB) + only the components ggml-cuda needs,
     # instead of the ~5 GB "devel" image (which also carries profilers, samples,
-    # docs). Components are version-pinned; GGML_CUDA_CCCL_VERSION still pins
-    # CCCL v3.4.3 at configure time for CTK < 13.5.
-    container: nvidia/cuda:12.8.2-base-ubuntu24.04
+    # docs). Components are version-pinned to CUDA 13.5; the CCCL v3.4.3 pin
+    # (GGML_CUDA_CCCL_VERSION) is dropped -- only needed for CTK < 13.5.
+    container: nvidia/cuda:13.5.1-base-ubuntu24.04
     strategy:
       fail-fast: false
       matrix:
@@ -163,10 +163,10 @@ jobs:
           # + cuobjdump (SASS check); file/objdump/strings for the structural checks
           apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build libssl-dev jq ccache file \
-            cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 \
-            cuda-nvrtc-dev-12-8 cuda-cccl-12-8 cuda-cuobjdump-12-8
+            cuda-nvcc-13-5 cuda-cudart-dev-13-5 libcublas-dev-13-5 \
+            cuda-nvrtc-dev-13-5 cuda-cccl-13-5 cuda-cuobjdump-13-5
           # the base image ships no /usr/local/cuda symlink or PATH; wire them up
-          ln -sfn /usr/local/cuda-12.8 /usr/local/cuda
+          ln -sfn /usr/local/cuda-13.5 /usr/local/cuda
           echo "CUDA_HOME=/usr/local/cuda" >> "$GITHUB_ENV"
           echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
           # fail fast HERE (not deep in a long build) if a component is missing
@@ -200,7 +200,6 @@ jobs:
             -DGGML_CUDA_NCCL=OFF \
             -DGGML_NATIVE=OFF \
             -DCMAKE_CUDA_ARCHITECTURES="${SM}-real" \
-            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
@@ -275,15 +274,15 @@ jobs:
           # missed those (libllama-* != libllama.so*), so shipped binaries couldn't
           # run. The fork's own release.yml packs the whole bin dir. Transform
           # "s,^\.,${top}," (not "s,^,${top}/,") avoids double-nesting.
-          tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-sm${SM}-cuda12.8-system.tar.gz" \
+          tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-sm${SM}-cuda13.5-system.tar.gz" \
             --transform "s,^\.,${top}," -C /tmp/upstream/build/bin .
           # --- bundled variant: build/bin + CUDA runtime libs under lib/ (RPATH $ORIGIN/lib) ---
           rm -rf /tmp/dist/stage && mkdir -p /tmp/dist/stage/lib
           cp -a /tmp/upstream/build/bin/. /tmp/dist/stage/
-          cp -L /usr/local/cuda/lib64/libcudart.so.12 /tmp/dist/stage/lib/
-          cp -L /usr/local/cuda/lib64/libcublas.so.12 /tmp/dist/stage/lib/
-          cp -L /usr/local/cuda/lib64/libcublasLt.so.12 /tmp/dist/stage/lib/
-          tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-sm${SM}-cuda12.8.tar.gz" \
+          cp -L /usr/local/cuda/lib64/libcudart.so.13 /tmp/dist/stage/lib/
+          cp -L /usr/local/cuda/lib64/libcublas.so.13 /tmp/dist/stage/lib/
+          cp -L /usr/local/cuda/lib64/libcublasLt.so.13 /tmp/dist/stage/lib/
+          tar -czf "/tmp/dist/llamampere-${LABEL}-linux-x64-sm${SM}-cuda13.5.tar.gz" \
             --transform "s,^\.,${top}," -C /tmp/dist/stage .
           # --- checksums ---
           ( cd /tmp/dist && sha256sum *.tar.gz > "SHA256SUMS-${LABEL}.txt" )
@@ -345,14 +344,14 @@ jobs:
             echo "MTP speculative decoding / DFlash 2 / TurboQuant KV cache / card presets (--preset 24ink etc.) / LoRA adapters / CUDA graphs"
             echo
             echo "## Variants (per SM, Linux only)"
-            echo "- \`...-linux-x64-smNN-cuda12.8.tar.gz\`: **bundled** -- ships the CUDA runtime libs; the host needs only the NVIDIA driver (R550+)."
+            echo "- \`...-linux-x64-smNN-cuda13.5.tar.gz\`: **bundled** -- ships the CUDA runtime libs; the host needs only the NVIDIA driver (R550+)."
             echo "- \`...-system.tar.gz\`: **system CUDA** -- binaries only; the host supplies its own CUDA toolkit/runtime (libcudart/libcublas/libcublasLt)."
             echo
             echo "Linux binaries carry RUNPATH \`\$ORIGIN:\$ORIGIN/lib\`; the bundled tarball's \`lib/\` holds libcudart/libcublas/libcublasLt."
             echo
             echo "## Usage"
             echo '```'
-            echo "tar xzf llamampere-${LABEL}-linux-x64-sm86-cuda12.8.tar.gz && cd llamampere-${LABEL}-linux-x64-sm86"
+            echo "tar xzf llamampere-${LABEL}-linux-x64-sm86-cuda13.5.tar.gz && cd llamampere-${LABEL}-linux-x64-sm86"
             echo "./llama-server --preset 24ink -m models/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf"
             echo "./llama-bench -m models/qwen.gguf -ngl 99"
             echo '```'
