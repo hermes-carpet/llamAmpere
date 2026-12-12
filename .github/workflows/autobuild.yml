@@ -344,7 +344,7 @@ jobs:
             echo "MTP speculative decoding / DFlash 2 / TurboQuant KV cache / card presets (--preset 24ink etc.) / LoRA adapters / CUDA graphs"
             echo
             echo "## Variants (per SM, Linux only)"
-            echo "- \`...-linux-x64-smNN-cuda13.5.tar.gz\`: **bundled** -- ships the CUDA runtime libs; the host needs only the NVIDIA driver (R550+)."
+            echo "- \`...-linux-x64-smNN-cuda13.5.tar.gz\`: **bundled** -- ships the CUDA runtime libs; the host needs only the NVIDIA driver (R580+; CUDA 13.5 targets R620)."
             echo "- \`...-system.tar.gz\`: **system CUDA** -- binaries only; the host supplies its own CUDA toolkit/runtime (libcudart/libcublas/libcublasLt)."
             echo
             echo "Linux binaries carry RUNPATH \`\$ORIGIN:\$ORIGIN/lib\`; the bundled tarball's \`lib/\` holds libcudart/libcublas/libcublasLt."
