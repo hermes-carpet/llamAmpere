@@ -10,9 +10,9 @@
 #
 # The GPU driver (libcuda.so.1) is NOT bundled — nvidia-container-toolkit
 # injects the host driver at runtime. Run with:  docker run --gpus all <image>
-# Host needs: NVIDIA driver >= 550 (CUDA 12.8) + nvidia-container-toolkit.
+# Host needs: NVIDIA driver >= 580.65 (CUDA 13.x; CUDA 13.5 = R620 branch) + nvidia-container-toolkit.
 
-ARG CUDA_VERSION=12.8.2
+ARG CUDA_VERSION=13.5.1
 
 # ===== Stage 1: build =====
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS build
@@ -37,7 +37,6 @@ RUN cmake -B build -G Ninja \
         -DGGML_CUDA_NCCL=OFF \
         -DGGML_NATIVE=OFF \
         -DCMAKE_CUDA_ARCHITECTURES=86-real \
-        -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
         -DLLAMA_BUILD_EXAMPLES=OFF \
         -DLLAMA_BUILD_TESTS=OFF \
         -DLLAMA_BUILD_TOOLS=ON \
