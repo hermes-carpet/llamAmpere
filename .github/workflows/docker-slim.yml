@@ -39,5 +39,5 @@ jobs:
           build-args: |
             LLAMAMPERE_REF=${{ github.event.inputs.ref || 'main' }}
           tags: |
-            ${{ env.IMAGE }}:sm86-cuda12.8
+            ${{ env.IMAGE }}:sm86-cuda13.5
             ${{ env.IMAGE }}:latest
