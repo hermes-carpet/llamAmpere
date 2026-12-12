@@ -25,8 +25,8 @@
 #   - system:   binaries only -- the host supplies its own CUDA toolkit/runtime.
 #
 # Runner notes: Linux uses the cuda "base" image + pinned components (~1 GB vs
-# the ~5 GB devel image). Build is -j 2 (not nproc=4): ai4.cu/mmvq.cu are
-# heavily templated and 4 parallel nvcc OOM-killed the 16 GB runner.
+# the ~5 GB devel image). Build is -j 4 + a best-effort 4G swap net: sm86-only
+# lowers the per-nvcc peak vs the 2-arch build that OOM'd the 16 GB runner.
 
 name: autobuild
 
